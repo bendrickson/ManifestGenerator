@@ -6,12 +6,14 @@ from typing import Dict, List, Tuple
 from .model import LineItem, ParseOutput, DeliverableType, SubmissionStage
 from .util import (
     split_tokens,
-    detect_sequence_prefix_and_frame,
     frames_are_consecutive,
     peel_suffix_tokens,
     core_tokens_to_shot,
     ASSET_EXTS,
     SEQUENCE_EXTS,
+    SINGLE_FILE_EXTS,
+    SEQ_FRAME_RE,
+    SEQ_FRAME_UNDERSCORE_RE,
 )
 
 
@@ -19,9 +21,12 @@ def parse_outgoing(files: List[Path], fixed_stage: SubmissionStage) -> ParseOutp
     ignored: List[Path] = []
 
     # --- Pass 1: collect plates (single files + sequences) and build shot set ---
-    # sequences grouped by (prefix, ext)
-    seq_groups: Dict[Tuple[str, str], List[Tuple[Path, int]]] = {}
-    # single file plates store path
+    # Dot-delimited (e.g. name.1001.exr): unambiguous — single-frame groups allowed.
+    # Underscore-delimited (e.g. name_1001.exr): ambiguous — shot codes can also end in
+    # digits, so 2+ consecutive files are required before treating as a sequence.
+    # The consecutive-increment check is the primary determinant.
+    dot_groups: Dict[Tuple[str, str], List[Tuple[Path, int]]] = {}
+    underscore_groups: Dict[Tuple[str, str], List[Tuple[Path, int]]] = {}
     plate_files: List[Path] = []
 
     for p in files:
@@ -32,13 +37,16 @@ def parse_outgoing(files: List[Path], fixed_stage: SubmissionStage) -> ParseOutp
         if ext in ASSET_EXTS:
             continue
 
-        # detect sequences ONLY for known sequence exts, requiring dot frame
         if ext in SEQUENCE_EXTS:
-            seq = detect_sequence_prefix_and_frame(stem)
-            if seq:
-                prefix, frame = seq
-                key = (prefix, ext.lstrip("."))
-                seq_groups.setdefault(key, []).append((p, frame))
+            m = SEQ_FRAME_RE.match(stem)
+            if m:
+                key = (m.group("prefix"), ext.lstrip("."))
+                dot_groups.setdefault(key, []).append((p, int(m.group("frame"))))
+                continue
+            m = SEQ_FRAME_UNDERSCORE_RE.match(stem)
+            if m:
+                key = (m.group("prefix"), ext.lstrip("."))
+                underscore_groups.setdefault(key, []).append((p, int(m.group("frame"))))
                 continue
 
         # .mov: could be ref or plate. Determine by suffix token REF/Reference only.
@@ -55,8 +63,22 @@ def parse_outgoing(files: List[Path], fixed_stage: SubmissionStage) -> ParseOutp
                 # refs are not plates; handled in pass 2
                 continue
 
-        # otherwise treat as a plate candidate (any format allowed), but require shot parse
-        plate_files.append(p)
+        # Only recognised single-file formats can be plates; anything else (e.g. .csv,
+        # .txt, manifest files) is ignored immediately rather than reaching shot parsing.
+        if ext in SINGLE_FILE_EXTS:
+            plate_files.append(p)
+        else:
+            ignored.append(p)
+
+    # Confirm underscore groups only when 2+ files are consecutive.
+    # A single image file with a trailing number is a plate, not a sequence.
+    seq_groups: Dict[Tuple[str, str], List[Tuple[Path, int]]] = dict(dot_groups)
+    for key, pf in underscore_groups.items():
+        frames = [fr for _, fr in pf]
+        if len(frames) >= 2 and frames_are_consecutive(frames):
+            seq_groups[key] = pf
+        else:
+            plate_files.extend(p for p, _ in pf)
 
     # Build plate entries and shot set
     plate_entries: List[dict] = []

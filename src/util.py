@@ -17,11 +17,18 @@ VERSION_TOKEN_RE = re.compile(r"(?i)^v\d+$")  # v1, V01, v001, etc.
 # Plate variant (Outgoing): single trailing letter token, e.g. _A / _B
 PLATE_VARIANT_RE = re.compile(r"^[A-Za-z]$")
 
-# Sequence frame: MUST be dot + digits at end of stem (before extension)
+# Sequence frame: dot-delimited (primary, unambiguous — dots never appear in shot codes)
 SEQ_FRAME_RE = re.compile(r"^(?P<prefix>.+)\.(?P<frame>\d{3,8})$")
+# Sequence frame: underscore-delimited fallback.
+# Digit count alone cannot distinguish frame numbers from shot code components (e.g. _0010).
+# Callers MUST require 2+ consecutive files before treating an underscore group as a sequence.
+SEQ_FRAME_UNDERSCORE_RE = re.compile(r"^(?P<prefix>.+)_(?P<frame>\d{3,8})$")
 
 ASSET_EXTS = {".cube", ".cdl", ".edl", ".avb"}
 SEQUENCE_EXTS = {".exr", ".dpx", ".tif", ".tiff", ".png", ".jpg", ".jpeg"}  # extend if needed
+# Single-file deliverable/plate formats. Files with extensions outside these three sets
+# are not recognised deliverables and will be added to ignored_files.
+SINGLE_FILE_EXTS = {".mov", ".mxf", ".mp4", ".r3d"}
 
 
 def is_hidden(p: Path) -> bool:
@@ -29,19 +36,27 @@ def is_hidden(p: Path) -> bool:
 
 
 def split_tokens(stem: str) -> List[str]:
-    # split on underscores/hyphens; do not split on dots (dots are used for frame parsing)
-    return [t for t in re.split(r"[_\-]+", stem) if t]
+    # Split on underscores, hyphens, and whitespace.
+    # Dots are intentionally excluded — they delimit frame numbers in sequence stems.
+    return [t for t in re.split(r"[_\-\s]+", stem) if t]
 
 
 def detect_sequence_prefix_and_frame(stem: str) -> Optional[Tuple[str, int]]:
     """
-    Only matches <prefix>.<frame> at end of stem (dot required).
-    Example: ABC_010_0010_A.1001 -> ("ABC_010_0010_A", 1001)
+    Detects <prefix>.<frame> (dot-delimited, primary) or <prefix>_<frame>
+    (underscore-delimited fallback, 4+ digits) at the end of a stem.
+
+    Examples:
+        ABC_010_0010_A.1001  -> ("ABC_010_0010_A", 1001)   # dot-delimited
+        ABC_010_0010_v001_1001 -> ("ABC_010_0010_v001", 1001)  # underscore-delimited
     """
     m = SEQ_FRAME_RE.match(stem)
-    if not m:
-        return None
-    return m.group("prefix"), int(m.group("frame"))
+    if m:
+        return m.group("prefix"), int(m.group("frame"))
+    m = SEQ_FRAME_UNDERSCORE_RE.match(stem)
+    if m:
+        return m.group("prefix"), int(m.group("frame"))
+    return None
 
 
 def frames_are_consecutive(frames: List[int]) -> bool:
